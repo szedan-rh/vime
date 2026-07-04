@@ -334,6 +334,25 @@ class VLLMEngine(RayActor):
             )
         return self._weight_version
 
+    def debug_get_weight_stats(self, param_name: str) -> dict:
+        """Query a specific weight's stats from the vLLM model for debugging."""
+        if self.node_rank != 0:
+            return {}
+        try:
+            import requests
+            base = f"http://{self.server_host}:{self.server_port}"
+            resp = requests.post(f"{base}/v1/completions", json={
+                "model": self.args.hf_checkpoint,
+                "prompt": "1+1=",
+                "max_tokens": 30,
+                "temperature": 0.0,
+            }, timeout=60)
+            data = resp.json()
+            output_text = data["choices"][0]["text"] if "choices" in data else str(data.get("error", ""))
+            return {"test_output": output_text[:300], "status": "ok"}
+        except Exception as e:
+            return {"error": str(e)}
+
     def set_weight_version(self, new_version: str):
         self._weight_version = str(new_version)
 

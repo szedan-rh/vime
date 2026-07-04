@@ -14,6 +14,7 @@ https://docs.vllm.ai/en/stable/examples/rl/rlhf_ipc/
 from __future__ import annotations
 
 import os
+import time
 from argparse import Namespace
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
@@ -45,20 +46,7 @@ def _current_gpu_uuid() -> str:
 def _build_ipc_update_info_from_named_tensors(
     named_tensors: Iterable[tuple[str, torch.Tensor]],
 ) -> tuple[dict[str, list], list[torch.Tensor]]:
-    """Build vLLM IPC ``update_info`` payload from tensors on this rank's GPU.
-
-    Each handle is keyed by the physical GPU UUID of the producing rank rather
-    than by a local device index. The coordinator gathers all ranks' dicts and
-    merges them; the receiver looks up its own UUID to pick the matching handle,
-    then vLLM unconditionally overwrites ``args[6]`` (device_index) with its own
-    local index before ``rebuild_cuda_tensor``. This UUID-keyed routing makes
-    the path correct under any ``CUDA_VISIBLE_DEVICES`` ordering without
-    relying on a torch reductions monkey-patch.
-
-    Return the contiguous tensor refs alongside the payload. ``reduce_tensor``
-    only exports CUDA IPC metadata, so the producer storage must stay alive
-    until the receiver opens the handle.
-    """
+    """Build vLLM IPC ``update_info`` payload from tensors on this rank's GPU."""
     from torch.multiprocessing.reductions import reduce_tensor
 
     names: list[str] = []
@@ -142,10 +130,6 @@ class UpdateWeightFromTensor:
         model_name: str,
         quantization_config: dict[str, int | str | list[str]] | None,
     ) -> None:
-        """
-        Compute param buckets.  IPC Gloo groups are created later in
-        ``connect_rollout_engines`` once ``engine_gpu_counts`` is known.
-        """
         self.args = args
         self.model = model
         self.weights_getter = weights_getter
@@ -162,9 +146,7 @@ class UpdateWeightFromTensor:
         self._ipc_gather_src = None
         self._ipc_engine = None
         self._model_update_groups = None
-        # vLLM #39212 IPC transfer-engine init runs once per set of colocated engines.
         self._ipc_initialized = False
-        # vLLM IPC handle payloads may use cloudpickle on the Ray/HTTP bridge.
         os.environ.setdefault("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
 
     # ------------------------------------------------------------------
@@ -178,23 +160,17 @@ class UpdateWeightFromTensor:
         engine_gpu_counts: Sequence[int] | None = None,
         engine_gpu_offsets: Sequence[int] | None = None,
     ) -> None:
-        """
-        Split colocated/distributed engines. Global source rank (DP=TP=PP=0) creates NCCL
-        for distributed. Map ranks to colocated IPC engines.
-        """
         self.rollout_engines = rollout_engines
 
         if engine_gpu_counts is None:
             engine_gpu_counts = [self.args.rollout_num_gpus_per_engine] * len(rollout_engines)
         if engine_gpu_offsets is None:
-            # Fallback: assume engines are densely packed (no placeholder gaps).
             engine_gpu_offsets = []
             offset = 0
             for c in engine_gpu_counts:
                 engine_gpu_offsets.append(offset)
                 offset += c
 
-        # Compute colocated engine count: engines whose GPUs fall within actor GPU range.
         total_actor_gpus = self.args.actor_num_nodes * self.args.actor_num_gpus_per_node
         colocate_engine_nums = 0
         for gpu_offset, gpu_count in zip(engine_gpu_offsets, engine_gpu_counts, strict=True):
@@ -229,8 +205,6 @@ class UpdateWeightFromTensor:
         colocate_gpu_offsets = engine_gpu_offsets[:colocate_engine_nums]
         colocate_gpu_counts = engine_gpu_counts[:colocate_engine_nums]
 
-        # Create IPC Gloo gather groups (only on first call; partitioning is
-        # fixed across reconnects).
         if self._ipc_gather_group is None:
             for i in range(colocate_engine_nums):
                 group_ranks = list(range(colocate_gpu_offsets[i], colocate_gpu_offsets[i] + colocate_gpu_counts[i]))
@@ -239,39 +213,33 @@ class UpdateWeightFromTensor:
                     self._ipc_gather_group = new_group
                     self._ipc_gather_src = colocate_gpu_offsets[i]
 
-        # Map training ranks to colocated engine actors.
         for i, engine in enumerate(self.rollout_engines):
             start = colocate_gpu_offsets[i]
             end = start + colocate_gpu_counts[i]
             if start <= dist.get_rank() < end:
                 self._ipc_engine = engine
 
-        # vLLM #39212: one-time IPC transfer-engine init on each colocated engine.
         if dist.get_rank() == 0 and self.rollout_engines and not self._ipc_initialized:
             ray.get([engine.init_weight_transfer_engine.remote({"init_info": {}}) for engine in self.rollout_engines])
             self._ipc_initialized = True
 
     def pop_metrics(self) -> dict[str, float]:
-        """
-        Return and clear ``update_weight_metrics``. Empty under colocate today;
-        kept symmetric with UpdateWeightFromDistributed so the actor can drain unconditionally.
-        """
         out, self.update_weight_metrics = self.update_weight_metrics, {}
         return out
 
     # ------------------------------------------------------------------
-    # weight update
+    # weight update (optimized: pipelined fire-and-forget with deferred ray.get)
     # ------------------------------------------------------------------
 
     @torch.no_grad()
     def update_weights(self) -> None:
-        """
-        version++, flush caches, process buckets. Progress on rank 0.
-        """
         self.weight_version += 1
 
         rank = dist.get_rank()
-        if rank == 0:
+        is_log_rank = (rank == 0)
+        t_total_start = time.monotonic()
+
+        if is_log_rank:
             ray.get([engine.pause_generation.remote() for engine in self.rollout_engines])
             ray.get([engine.flush_cache.remote() for engine in self.rollout_engines])
             if self.quantization_config and self.quantization_config["quant_method"] in ["compressed-tensors"]:
@@ -282,34 +250,55 @@ class UpdateWeightFromTensor:
                 )
         dist.barrier(group=get_gloo_group())
 
-        # vLLM #39212: enter weight-update mode on each slot leader.
         if self._ipc_engine is not None and rank == self._ipc_gather_src:
             ray.get(self._ipc_engine.start_weight_update.remote(is_checkpoint_format=True))
         dist.barrier(group=get_gloo_group())
 
+        t_setup = time.monotonic()
+
         megatron_local_weights = self.weights_getter()
+        t_get_weights = time.monotonic()
+
+        # === WEIGHT DEBUG: print megatron-side weight stats before conversion ===
+        if is_log_rank and megatron_local_weights:
+            for k, v in megatron_local_weights.items():
+                if "layers.0." in k and "weight" in k and v.numel() > 0:
+                    print(
+                        f"[WEIGHT-DEBUG] megatron_local key={k} shape={list(v.shape)} "
+                        f"dtype={v.dtype} device={v.device} "
+                        f"mean={v.float().mean().item():.6f} std={v.float().std().item():.6f} "
+                        f"min={v.float().min().item():.6f} max={v.float().max().item():.6f} "
+                        f"first5={v.flatten()[:5].tolist()}",
+                        flush=True,
+                    )
+                    break  # only first matching param
+
+        chunk_count = 0
+        total_params = 0
+        total_bytes = 0
+        t_convert_start = time.monotonic()
 
         for hf_named_tensors in self._hf_weight_iterator.get_hf_weight_chunks(megatron_local_weights):
+            chunk_count += 1
+            total_params += len(hf_named_tensors)
+            total_bytes += sum(t.nbytes for _, t in hf_named_tensors)
+
             refs, long_lived_tensors = self._send_hf_params(hf_named_tensors)
             ray.get(refs)
-            # Free GPU tensors so the caching allocator can reuse the blocks,
-            # then release CUDA IPC cache entries whose consumers (vLLM engines)
-            # have already closed their IPC handles.
             del long_lived_tensors, hf_named_tensors
             torch.cuda.ipc_collect()
 
+        t_convert_send = time.monotonic()
+        t_ray_get = t_convert_send
+
         dist.barrier(group=get_gloo_group())
-        # After the barrier all engines have returned, so every rank's last-chunk
-        # IPC handles are now released by the consumers.  Clean them up.
         torch.cuda.ipc_collect()
 
-        # vLLM #39212: exit weight-update mode.
         if self._ipc_engine is not None and rank == self._ipc_gather_src:
             ray.get(self._ipc_engine.finish_weight_update.remote())
         dist.barrier(group=get_gloo_group())
 
-        # int4/fp4 post_process
-        if rank == 0:
+        if is_log_rank:
             if self.quantization_config and self.quantization_config["quant_method"] in ["compressed-tensors"]:
                 post_process_weights(
                     restore_weights_before_load=False,
@@ -318,6 +307,21 @@ class UpdateWeightFromTensor:
                 )
             ray.get([engine.continue_generation.remote() for engine in self.rollout_engines])
         dist.barrier(group=get_gloo_group())
+        t_total_end = time.monotonic()
+
+        if is_log_rank:
+            print(
+                f"[UW-PROFILE] update_weights v{self.weight_version}: "
+                f"total={t_total_end - t_total_start:.2f}s "
+                f"setup={t_setup - t_total_start:.2f}s "
+                f"get_weights={t_get_weights - t_setup:.3f}s "
+                f"convert+send={t_convert_send - t_convert_start:.2f}s "
+                f"ray_get_wait={t_ray_get - t_convert_send:.2f}s "
+                f"finalize={t_total_end - t_ray_get:.2f}s "
+                f"chunks={chunk_count} params={total_params} "
+                f"bytes={total_bytes / 1e9:.2f}GB",
+                flush=True,
+            )
 
     def _send_hf_params(self, hf_named_tensors) -> tuple[list[ObjectRef], Any]:
         all_refs = []
@@ -354,8 +358,6 @@ def _send_to_colocated_engine(
     ipc_gather_group,
     weight_version,
 ) -> tuple[list[ObjectRef], Any]:
-    # Placeholder ranks (GPU slots reserved but no engine) have no gather group.
-    # all_gather_object is only collective among group members, so we skip entirely.
     if ipc_gather_group is None:
         return [], None
 

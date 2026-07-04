@@ -9,7 +9,39 @@ from contextlib import contextmanager, nullcontext
 from functools import partial
 from pathlib import Path
 
+import psutil
 import torch
+
+
+def _log_gpu_mem(tag):
+    if not torch.distributed.is_initialized():
+        return
+    try:
+        tp_rank = mpu.get_tensor_model_parallel_rank()
+        cp_rank = mpu.get_context_parallel_rank()
+        pp_rank = mpu.get_pipeline_model_parallel_rank()
+    except Exception:
+        if torch.distributed.get_rank() != 0:
+            return
+        tp_rank = cp_rank = pp_rank = 0
+    if tp_rank != 0 or cp_rank != 0:
+        return
+    dev = torch.cuda.current_device()
+    alloc = torch.cuda.memory_allocated(dev) / (1024**3)
+    reserved = torch.cuda.memory_reserved(dev) / (1024**3)
+    peak_alloc = torch.cuda.max_memory_allocated(dev) / (1024**3)
+    peak_reserved = torch.cuda.max_memory_reserved(dev) / (1024**3)
+    free, total = torch.cuda.mem_get_info(dev)
+    free_g = free / (1024**3)
+    total_g = total / (1024**3)
+    vm = psutil.virtual_memory()
+    print(
+        f"[MEM-train] pp={pp_rank} {tag}: "
+        f"alloc={alloc:.2f}G reserved={reserved:.2f}G free={free_g:.2f}G total={total_g:.2f}G "
+        f"peak_alloc={peak_alloc:.2f}G peak_reserved={peak_reserved:.2f}G "
+        f"host={vm.used/1e9:.1f}/{vm.total/1e9:.1f}G({vm.percent}%)",
+        flush=True,
+    )
 from megatron.core import mpu
 from megatron.core.distributed import DistributedDataParallel as DDP
 from megatron.core.distributed import finalize_model_grads
@@ -292,6 +324,7 @@ def setup_model_and_optimizer(
     assert args.load is not None or args.pretrained_checkpoint is not None
 
     model = get_model(get_model_provider_func(args, role), ModelType.encoder_or_decoder)
+    _log_gpu_mem("after_get_model(before_optimizer)")
 
     # Optimizer
     kwargs = {}
@@ -599,6 +632,28 @@ def train_one_step(
             args.allgather_cp,
         )
 
+        if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+            tokens = batch["tokens"]
+            n_tokens = tokens.numel()
+            psp = batch.get("packed_seq_params", None)
+            if psp is not None and hasattr(psp, "cu_seqlens_q"):
+                cu = psp.cu_seqlens_q
+                n_seqs = cu.numel() - 1
+                seq_lens = (cu[1:] - cu[:-1]).tolist()
+                total_len = batch.get("total_lengths", None)
+                resp_len = batch.get("response_lengths", None)
+                total_str = total_len.tolist() if hasattr(total_len, 'tolist') else (total_len if total_len is not None else "N/A")
+                resp_str = resp_len.tolist() if hasattr(resp_len, 'tolist') else (resp_len if resp_len is not None else "N/A")
+                print(
+                    f"[MICROBATCH] tokens={n_tokens} seqs={n_seqs} shape={list(tokens.shape)} "
+                    f"seq_lens={seq_lens[:5]}{'...' if n_seqs > 5 else ''} "
+                    f"total_lens={total_str[:5] if isinstance(total_str, list) else total_str}{'...' if isinstance(total_str, list) and len(total_str) > 5 else ''} "
+                    f"resp_lens={resp_str[:5] if isinstance(resp_str, list) else resp_str}{'...' if isinstance(resp_str, list) and len(resp_str) > 5 else ''}",
+                    flush=True,
+                )
+            else:
+                print(f"[MICROBATCH] tokens={n_tokens} shape={list(tokens.shape)}", flush=True)
+
         if os.environ.get("ENABLE_ROUTING_REPLAY", "0") == "1":
             old_stage = os.environ["ROUTING_REPLAY_STAGE"]
             os.environ["ROUTING_REPLAY_STAGE"] = "replay_forward"
@@ -635,9 +690,14 @@ def train_one_step(
         if os.environ.get("ENABLE_ROUTING_REPLAY", "0") == "1":
             os.environ["ROUTING_REPLAY_STAGE"] = old_stage
 
+        _log_gpu_mem("after_forward_step")
         return output_tensor, partial(loss_function, args, batch, num_microbatches, step_global_batch_size)
 
     # Forward pass.
+    if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+        print(f"[TRAIN-STEP] num_microbatches={num_microbatches} step_global_batch_size={step_global_batch_size}", flush=True)
+    torch.cuda.reset_peak_memory_stats()
+    _log_gpu_mem("before_fwd_bwd")
     forward_backward_func = get_forward_backward_func()
     losses_reduced = forward_backward_func(
         forward_step_func=_wrap_forward_step_with_microbatch_pbar(forward_step, microbatch_pbar),
@@ -649,6 +709,7 @@ def train_one_step(
         decoder_seq_length=args.decoder_seq_length,
         forward_only=False,
     )
+    _log_gpu_mem("after_fwd_bwd")
 
     valid_step = True
     grad_norm = float("nan")
@@ -672,7 +733,10 @@ def train_one_step(
 
     if valid_step:
         # Update parameters.
+        torch.cuda.reset_peak_memory_stats()
+        _log_gpu_mem("before_optimizer_step")
         update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
+        _log_gpu_mem("after_optimizer_step")
 
         # Update learning rate. Use the per-step global_batch_size when dynamic
         # batching is on so the scheduler's samples-seen counter tracks reality.
@@ -683,6 +747,7 @@ def train_one_step(
     for model_chunk in model:
         model_chunk.zero_grad_buffer()
     optimizer.zero_grad()
+    _log_gpu_mem("after_zero_grad")
 
     if mpu.is_pipeline_last_stage(ignore_virtual=True):
         loss_reduced = reduce_train_step_metrics(
@@ -979,10 +1044,15 @@ def initialize_model_and_optimizer(
             DDP-wrapped model chunks, optimizer, scheduler, and iteration index.
     """
 
+    torch.cuda.reset_peak_memory_stats()
+    _log_gpu_mem("before_setup_model_and_optimizer")
     model, optimizer, opt_param_scheduler = setup_model_and_optimizer(args, role)
+    _log_gpu_mem("after_setup_model_and_optimizer(model+optimizer)")
     model[0].role = role
     reinit_critic_output_layer = _critic_output_layer_needs_reinit(args, model, role)
     clear_memory()
+    torch.cuda.reset_peak_memory_stats()
+    _log_gpu_mem("before_load_checkpoint")
     iteration, _ = load_checkpoint(
         model,
         optimizer,
@@ -990,10 +1060,29 @@ def initialize_model_and_optimizer(
         checkpointing_context={},
         skip_load_to_model_and_opt=False,
     )
+    _log_gpu_mem("after_load_checkpoint")
+
+    # === WEIGHT DEBUG: print megatron model weight stats after checkpoint load ===
+    if torch.distributed.get_rank() == 0:
+        for m in model:
+            for name, param in m.named_parameters():
+                if "layers.0." in name and "weight" in name and param.numel() > 0:
+                    print(
+                        f"[WEIGHT-DEBUG] megatron_after_ckpt name={name} "
+                        f"shape={list(param.shape)} dtype={param.dtype} "
+                        f"mean={param.float().mean().item():.6f} "
+                        f"std={param.float().std().item():.6f} "
+                        f"first5={param.flatten()[:5].tolist()}",
+                        flush=True,
+                    )
+                    break
+            break
+
     if reinit_critic_output_layer:
         _reinitialize_critic_output_layer(args, model)
         if (args.fp16 or args.bf16) and optimizer is not None:
             optimizer.reload_model_params()
     clear_memory()
+    _log_gpu_mem("after_initialize_model_and_optimizer")
 
     return model, optimizer, opt_param_scheduler, iteration

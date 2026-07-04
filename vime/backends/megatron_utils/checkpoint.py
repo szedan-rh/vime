@@ -1,7 +1,11 @@
 import logging
 import os
 import re
+import time
 from pathlib import Path
+
+import psutil
+import torch
 
 # TODO: may need to copy those 2 functions and do refactoring.
 from megatron.training.checkpointing import load_checkpoint as _load_checkpoint_megatron
@@ -94,8 +98,24 @@ logger = logging.getLogger(__name__)
 __all__ = ["save_checkpoint"]
 
 
+def _ckpt_log(tag):
+    rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else -1
+    if rank > 0:
+        return
+    vm = psutil.virtual_memory()
+    gpu_parts = []
+    for i in range(torch.cuda.device_count()):
+        free, total = torch.cuda.mem_get_info(i)
+        gpu_parts.append(f"gpu{i}:{(total-free)/1e9:.1f}/{total/1e9:.1f}G")
+    print(
+        f"[CKPT rank={rank}] {tag}: "
+        f"host={vm.used/1e9:.1f}/{vm.total/1e9:.1f}G({vm.percent}%) "
+        f"{' '.join(gpu_parts)} t={time.strftime('%H:%M:%S')}",
+        flush=True,
+    )
+
+
 def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_context, skip_load_to_model_and_opt):
-    # ref: how megatron `load_checkpoint` gets directory
     args = get_args()
     load_path = args.load
 
@@ -103,21 +123,31 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
         load_path
     ), f"{args.load=} does not exist or is an empty directory. Did you specify the wrong folder?"
 
+    _ckpt_log(f"load_checkpoint_enter path={load_path} is_megatron={_is_megatron_checkpoint(load_path)} "
+              f"no_load_optim={args.no_load_optim} finetune={args.finetune} "
+              f"optimizer_type={type(optimizer).__name__}")
+
     if _is_megatron_checkpoint(load_path):
-        return _load_checkpoint_megatron(
+        _ckpt_log("before_megatron_load_checkpoint")
+        result = _load_checkpoint_megatron(
             ddp_model=ddp_model,
             optimizer=optimizer,
             opt_param_scheduler=opt_param_scheduler,
             checkpointing_context=checkpointing_context,
             skip_load_to_model_and_opt=skip_load_to_model_and_opt,
         )
+        _ckpt_log("after_megatron_load_checkpoint")
+        return result
     else:
-        return _load_checkpoint_hf(
+        _ckpt_log("before_hf_load_checkpoint")
+        result = _load_checkpoint_hf(
             ddp_model=ddp_model,
             optimizer=optimizer,
             args=args,
             load_path=load_path,
         )
+        _ckpt_log("after_hf_load_checkpoint")
+        return result
 
 
 def _is_megatron_checkpoint(path: str | Path) -> bool:

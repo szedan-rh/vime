@@ -566,6 +566,20 @@ class RolloutManager:
             # if debug rollout only, we don't convert samples to train data and directly return
             return
         data = self._convert_samples_to_train_data(data)
+
+        # Debug: log per-sample token lengths and response lengths
+        token_lens = [len(t) for t in data["tokens"]]
+        resp_lens = data.get("response_lengths", [])
+        n = len(token_lens)
+        logger.info(
+            f"[ROLLOUT-DATA] n_samples={n} "
+            f"total_token_lens: min={min(token_lens)} max={max(token_lens)} "
+            f"avg={sum(token_lens)/max(n,1):.0f} sum={sum(token_lens)} "
+            f"resp_lens: min={min(resp_lens)} max={max(resp_lens)} "
+            f"avg={sum(resp_lens)/max(n,1):.0f} "
+            f"first5_total={token_lens[:5]} first5_resp={resp_lens[:5]}"
+        )
+
         return self._split_train_data_by_dp(data)
 
     def eval(self, rollout_id):

@@ -13,60 +13,60 @@
 
 set -ex
 
-# will prevent ray from buffering stdout/stderr
 export PYTHONUNBUFFERED=1
-
-NVLINK_COUNT=$(nvidia-smi topo -m 2>/dev/null | grep -o 'NV[0-9][0-9]*' | wc -l)
-if [ "$NVLINK_COUNT" -gt 0 ]; then
-    HAS_NVLINK=1
-else
-    HAS_NVLINK=0
-fi
-echo "HAS_NVLINK: $HAS_NVLINK (detected $NVLINK_COUNT NVLink references)"
+export NVTE_FP8_BLOCK_SCALING_FP32_SCALES=0
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/../.." &>/dev/null && pwd)"
+export PYTHONPATH="${PROJECT_ROOT}:/root/Megatron-LM/:${PYTHONPATH:-}"
+cd "${PROJECT_ROOT}"
 source "${SCRIPT_DIR}/../models/qwen3-30B-A3B.sh"
 
-# Base directory for checkpoints and related files (adjust if necessary)
-BASE_DIR="/root" 
+MODEL_ROOT="${MODEL_ROOT:-/mnt/lustre/aoshen/models}"
+DATA_ROOT="${DATA_ROOT:-/mnt/lustre/aoshen/datasets}"
+
+RUN_ID="$(date +%Y%m%d-%H%M%S)"
+LOG_DIR="${PROJECT_ROOT}/agent_run/results/qwen3-30b-fp8-${RUN_ID}"
+mkdir -p "${LOG_DIR}"
+LOG_FILE="${LOG_DIR}/train.log"
+echo "Logging to ${LOG_FILE}"
 
 CKPT_ARGS=(
-   --hf-checkpoint "${BASE_DIR}/Qwen3-30B-A3B-FP8/"
-   --ref-load "${BASE_DIR}/Qwen3-30B-A3B_torch_dist/"
-   --load "${BASE_DIR}/Qwen3-30B-A3B_vime/"
-   --save "${BASE_DIR}/Qwen3-30B-A3B_vime/"
-   --save-interval 20
+   --hf-checkpoint "${MODEL_ROOT}/Qwen3-30B-A3B-FP8"
+   --ref-load "${MODEL_ROOT}/Qwen3-30B-A3B_torch_dist"
+   --load "${MODEL_ROOT}/Qwen3-30B-A3B_torch_dist"
+   --save "${MODEL_ROOT}/Qwen3-30B-A3B_vime_fp8"
+   --save-interval 9999
 )
 
 ROLLOUT_ARGS=(
-   --prompt-data "${BASE_DIR}/dapo-math-17k.jsonl"
+   --prompt-data "${DATA_ROOT}/dapo-math-17k/dapo-math-17k.jsonl"
    --input-key prompt
    --label-key label
    --apply-chat-template
    --rollout-shuffle
-   --rm-type math
-   --num-rollout 200
-   --rollout-batch-size 16
-   --n-samples-per-prompt 8
-   --rollout-max-response-len 8192
-   --rollout-temperature 1
+   --rm-type deepscaler
+   --num-rollout 100
+   --rollout-batch-size 4
+   --n-samples-per-prompt 4
+   --rollout-max-response-len 4096
+   --rollout-temperature 1.0
 
-   --global-batch-size 128
-   --balance-data
+   --global-batch-size 16
 )
 
 EVAL_ARGS=(
-   --eval-interval 20
-   --eval-prompt-data aime "${BASE_DIR}/aime-2024.jsonl"
-   --n-samples-per-eval-prompt 16
-   --eval-max-response-len 16384
+   --eval-interval 9999
+   --eval-prompt-data aime "${DATA_ROOT}/aime-2024/aime-2024.jsonl"
+   --n-samples-per-eval-prompt 4
+   --eval-max-response-len 8192
    --eval-top-p 1
 )
 
 PERF_ARGS=(
-   --tensor-model-parallel-size 1
+   --tensor-model-parallel-size 4
    --sequence-parallel
-   --pipeline-model-parallel-size 4
+   --pipeline-model-parallel-size 1
    --context-parallel-size 1
    --expert-model-parallel-size 4
    --expert-tensor-parallel-size 1
@@ -78,10 +78,6 @@ PERF_ARGS=(
    # --micro-batch-size 1
    --use-dynamic-batch-size
    --max-tokens-per-gpu 20480
-
-   # use deepep for megatron
-   --moe-enable-deepep
-   --moe-token-dispatcher-type flex
 
    # fp8
    --transformer-impl transformer_engine
@@ -123,8 +119,8 @@ WANDB_ARGS=(
 )
 
 VLLM_ARGS=(
-   --rollout-num-gpus-per-engine 8
-   --vllm-gpu-memory-utilization 0.6
+   --rollout-num-gpus-per-engine 2
+   --vllm-gpu-memory-utilization 0.8
    --vllm-cudagraph-capture-sizes 1 2 4 8 $(seq 16 8 256)
    --vllm-enable-expert-parallel
    # --use-rollout-routing-replay
@@ -139,35 +135,16 @@ MISC_ARGS=(
    --attention-softmax-in-fp32
    # need to comment this when using model with MLA
    --attention-backend flash
+   --moe-token-dispatcher-type alltoall
 )
 
-# Get Ray Head node info automatically
-ip=$(ps aux | grep dashboard | grep -oP '(?<=--node-ip-address=)[0-9\.]+' | head -1)
-port=$(ps aux | grep dashboard | grep -oP '(?<=dashboard-port=)\d+' | head -1)
-export HEAD_NODE_ADDRESS="$ip"
-export DASHBOARD_PORT="$port"
-echo "Detected Ray Head IP: $HEAD_NODE_ADDRESS, Port: $DASHBOARD_PORT"
+TRAIN_ENV='{"PYTHONPATH":"'"${PYTHONPATH}"'","CUDA_DEVICE_MAX_CONNECTIONS":"1","NCCL_NVLS_ENABLE":"1","NVTE_FP8_BLOCK_SCALING_FP32_SCALES":"0","NCCL_TIMEOUT_MS":"36000000"}'
 
-export RAY_ADDRESS="http://${HEAD_NODE_ADDRESS}:${DASHBOARD_PORT}"
-
-# You should enable NVTE_FP8_BLOCK_SCALING_FP32_SCALES to use fp32 scales in fp8 training
-RUNTIME_ENV_JSON="{
-  \"env_vars\": {
-    \"PYTHONPATH\": \"/root/Megatron-LM/\",
-    \"CUDA_DEVICE_MAX_CONNECTIONS\": \"1\",
-    \"NVSHMEM_DISABLE_NCCL\": \"1\",
-    \"NCCL_NVLS_ENABLE\": \"${HAS_NVLINK}\",
-    \"NVTE_FP8_BLOCK_SCALING_FP32_SCALES\": \"1\",
-    \"NCCL_TIMEOUT_MS\":\"36000000\"
-  }
-}"
-
-ray job submit --address="${RAY_ADDRESS}" \
-   --runtime-env-json="${RUNTIME_ENV_JSON}" \
-   -- python3 train.py \
-   --actor-num-nodes 2 \
-   --actor-num-gpus-per-node 8 \
+python3 train.py \
+   --actor-num-nodes 1 \
+   --actor-num-gpus-per-node 4 \
    --colocate \
+   --train-env-vars "${TRAIN_ENV}" \
    ${MODEL_ARGS[@]} \
    ${CKPT_ARGS[@]} \
    ${ROLLOUT_ARGS[@]} \
@@ -177,4 +154,5 @@ ray job submit --address="${RAY_ADDRESS}" \
    ${PERF_ARGS[@]} \
    ${EVAL_ARGS[@]} \
    ${VLLM_ARGS[@]} \
-   ${MISC_ARGS[@]}
+   ${MISC_ARGS[@]} \
+   2>&1 | tee "${LOG_FILE}"

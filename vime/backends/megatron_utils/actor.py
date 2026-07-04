@@ -608,9 +608,22 @@ class MegatronTrainRayActor(TrainRayActor):
                 ray.get(self.rollout_manager.clear_updatable_num_new_engines.remote())
 
         with torch_memory_saver.disable() if self.args.offload_train else nullcontext():
+            # === WEIGHT DEBUG: query vLLM weight BEFORE update ===
+            if dist.get_rank() == 0 and rollout_engines:
+                try:
+                    vllm_debug = ray.get(rollout_engines[0].debug_get_weight_stats.remote(
+                        "model.layers.0.self_attn.q_a_proj.weight"
+                    ))
+                    logger.info(f"[WEIGHT-DEBUG] vLLM BEFORE update: {vllm_debug}")
+                except Exception as e:
+                    logger.info(f"[WEIGHT-DEBUG] vLLM BEFORE query failed: {e}")
+
             print_memory("before update_weights")
             self.weight_updater.update_weights()
             print_memory("after update_weights")
+
+            # NOTE: do NOT send inference requests here — engine is between
+            # finish_weight_update and onload_kv (KV cache still freed).
 
             if self.args.ci_test and len(rollout_engines) > 0 and self.weight_updater.weight_version > 0:
                 engine = random.choice(rollout_engines)
